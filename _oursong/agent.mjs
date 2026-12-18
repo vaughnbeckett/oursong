@@ -195,7 +195,7 @@ export function readAgentEnv(env = process.env) {
   const port = Number(rawPort);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error(`invalid AGENT_PORT: ${rawPort}`);
 
-  const rawTimeout = env.TIMEOUT_MINUTES ?? '360';
+  const rawTimeout = env.TIMEOUT_MINUTES ?? '340';
   const timeoutMinutes = Number(rawTimeout);
   if (!Number.isFinite(timeoutMinutes) || timeoutMinutes <= 0) {
     throw new Error(`invalid TIMEOUT_MINUTES: ${rawTimeout}`);

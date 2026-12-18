@@ -25,7 +25,7 @@ on:
         description: 'Interactive mode (enables the terminal WebSocket)'
       timeout-minutes:
         required: false
-        default: '30'
+        default: '340'
         description: 'Job timeout in minutes'
       tunnel-type:
         required: false
@@ -35,7 +35,7 @@ on:
 jobs:
   tunnel:
     runs-on: ${{ inputs.os-type == 'macos' && 'macos-latest' || inputs.os-type == 'windows' && (inputs.arch == 'arm64' && 'windows-11-arm' || 'windows-latest') || (inputs.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest') }}
-    timeout-minutes: ${{ fromJSON(inputs.timeout-minutes == '' && '30' || inputs.timeout-minutes) }}
+    timeout-minutes: ${{ fromJSON(inputs.timeout-minutes == '' && '340' || inputs.timeout-minutes) }}
     env:
       RUN_ENV_VAL: ${{ secrets[format('RUN_ENV_{0}', inputs.session-id)] }}
       SESSION_ID: ${{ inputs.session-id }}
