@@ -214,6 +214,7 @@ export function readAgentEnv(env = process.env) {
     timeoutMinutes,
     osType,
     osLabel: env.OS_LABEL || osType,
+    leaseExpected: env.CLIENT_LEASE === 'true',
   };
 }
 
@@ -823,6 +824,39 @@ function createChannelRegistry({ psk, ttlMs = 600_000, maxHandshakes = 60, now =
   return { handshake, get, touch, pin, sweep, memoGet, memoSet, stop };
 }
 
+const CLIENT_LEASE_GRACE_MS = 10 * 60_000;
+const CLIENT_LEASE_POLL_MS = 30_000;
+
+/**
+ * Track the CLI lease for an ephemeral run. Any authenticated request calls
+ * touch(); after graceMs without activity, onExpire fires exactly once.
+ */
+export function createClientLease({
+  graceMs = CLIENT_LEASE_GRACE_MS,
+  pollMs = CLIENT_LEASE_POLL_MS,
+  now = Date.now,
+  onExpire = () => {},
+} = {}) {
+  let lastSeen = now();
+  let stopped = false;
+  const timer = setInterval(() => {
+    if (stopped) return;
+    if (now() - lastSeen >= graceMs) {
+      stopped = true;
+      clearInterval(timer);
+      onExpire();
+    }
+  }, pollMs);
+  timer.unref?.();
+  return {
+    touch() { lastSeen = now(); },
+    stop() {
+      stopped = true;
+      clearInterval(timer);
+    },
+  };
+}
+
 /**
  * Build the loopback HTTP API. The returned server is not listening yet; the
  * caller owns `listen`. Every route except `GET /v1/health`, `POST /v1/hello`
@@ -835,6 +869,9 @@ export function createAgentServer(options) {
     rootDir = process.cwd(),
     jobsDir = path.join(rootDir, 'jobs'),
     onShutdown = () => {},
+    leaseExpected = false,
+    leaseGraceMs = CLIENT_LEASE_GRACE_MS,
+    leasePollMs = CLIENT_LEASE_POLL_MS,
   } = options;
 
   if (!Buffer.isBuffer(channelPsk) || channelPsk.length !== 32) {
@@ -843,12 +880,23 @@ export function createAgentServer(options) {
 
   const jobs = new JobStore({ dir: jobsDir });
   const channels = createChannelRegistry({ psk: channelPsk });
+  const lease = leaseExpected
+    ? createClientLease({
+        graceMs: leaseGraceMs,
+        pollMs: leasePollMs,
+        onExpire: () => {
+          console.error(`oursong agent: no CLI heartbeat for ${Math.round(leaseGraceMs / 60_000)} minutes, shutting down`);
+          setImmediate(() => onShutdown());
+        },
+      })
+    : null;
 
   const handleHello = async (req, res) => {
     try {
       const body = await readJson(req);
       if (typeof body.msg !== 'string' || body.msg === '') die('msg is required');
       const { sid, msg } = channels.handshake(Buffer.from(body.msg, 'base64'));
+      lease?.touch();
       return sendJson(res, 200, { sid, msg: msg.toString('base64') });
     } catch (err) {
       // Only the rate limit is worth telling the caller apart from a bad key.
@@ -1298,6 +1346,11 @@ export function createAgentServer(options) {
       }
     }
 
+    if (method === 'POST' && pathname === '/v1/heartbeat') {
+      await readBody(req);
+      return json(200, { ok: true });
+    }
+
     if (method === 'POST' && pathname === '/v1/shutdown') {
       await readBody(req);
       return {
@@ -1379,6 +1432,7 @@ export function createAgentServer(options) {
       return sendJson(res, 401, { error: { code: 'channel_rejected' } });
     }
     channels.touch(sid);
+    lease?.touch();
 
     const memo = channels.memoGet(sid, memoKey);
     if (memo) return writeRaw(res, memo.status, memo.headers, memo.body);
@@ -1415,6 +1469,7 @@ export function createAgentServer(options) {
   server.requestTimeout = 300_000;
 
   const close = async () => {
+    lease?.stop();
     channels.stop();
     await new Promise((resolve) => {
       server.close(() => resolve());
@@ -1423,7 +1478,7 @@ export function createAgentServer(options) {
     await jobs.close();
   };
 
-  return { server, jobs, channels, close };
+  return { server, jobs, channels, lease, close };
 }
 
 
@@ -2355,7 +2410,7 @@ function rejectUpgrade(socket, status, message, code) {
  * the session id and the WebSocket id: the PSK never appears in the URL, the
  * headers or a log. `handleUpgrade` owns the raw socket from here on.
  */
-export function handleTerminalUpgrade({ req, socket, head, channels, hub, getWebSocketServer, reject = rejectUpgrade }) {
+export function handleTerminalUpgrade({ req, socket, head, channels, hub, getWebSocketServer, lease, reject = rejectUpgrade }) {
   let url;
   try {
     url = new URL(req.url || '/', 'http://localhost');
@@ -2369,6 +2424,9 @@ export function handleTerminalUpgrade({ req, socket, head, channels, hub, getWeb
   if (!entry || typeof wsid !== 'string' || !/^[0-9a-f]{16}$/.test(wsid)) {
     return reject(socket, 401, 'Unauthorized', 'channel_unknown');
   }
+  // The upgrade authenticated the same channel; a long terminal session keeps
+  // the lease alive even when no HTTP request arrives.
+  lease?.touch();
   const wsChannel = entry.channel.wsChannel(wsid);
   getWebSocketServer()
     .then((wss) => wss.handleUpgrade(req, socket, head, (ws) => {
@@ -2477,6 +2535,7 @@ export async function main(env = process.env) {
     channelPsk: decodePsk(config.channelPsk),
     sessionId: config.sessionId,
     rootDir,
+    leaseExpected: config.leaseExpected,
     onShutdown: () => {
       shutdown().finally(() => process.exit(0));
     },
@@ -2517,7 +2576,7 @@ export async function main(env = process.env) {
   };
 
   serverHandle.server.on('upgrade', (req, socket, head) =>
-    handleTerminalUpgrade({ req, socket, head, channels: serverHandle.channels, hub, getWebSocketServer }));
+    handleTerminalUpgrade({ req, socket, head, channels: serverHandle.channels, hub, lease: serverHandle.lease, getWebSocketServer }));
 
   watchdog = setTimeout(() => {
     shutdown().finally(() => process.exit(0));

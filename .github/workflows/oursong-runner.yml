@@ -23,6 +23,10 @@ on:
         required: false
         default: 'false'
         description: 'Interactive mode (enables the terminal WebSocket)'
+      client-lease:
+        required: false
+        default: 'false'
+        description: 'Ephemeral run client lease: agent exits when CLI heartbeats stop'
       timeout-minutes:
         required: false
         default: '340'
@@ -40,6 +44,7 @@ jobs:
       RUN_ENV_VAL: ${{ secrets[format('RUN_ENV_{0}', inputs.session-id)] }}
       SESSION_ID: ${{ inputs.session-id }}
       TUNNEL_TYPE: ${{ inputs.tunnel-type }}
+      CLIENT_LEASE: ${{ inputs.client-lease }}
       TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}
       OS_TYPE: ${{ inputs.os-type }}
       OS_LABEL: ${{ inputs.os-type }}
