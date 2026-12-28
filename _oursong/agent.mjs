@@ -947,7 +947,6 @@ const CLIENT_LEASE_PREP_GRACE_MS = 60_000;
 export function createClientLease({
   graceMs = CLIENT_LEASE_GRACE_MS,
   prepGraceMs = CLIENT_LEASE_PREP_GRACE_MS,
-  now = Date.now,
   onExpire = () => {},
 } = {}) {
   let phase = 'pending';
