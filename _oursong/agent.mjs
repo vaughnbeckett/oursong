@@ -260,6 +260,99 @@ async function fileSize(file) {
   }
 }
 
+const TAIL_SCAN_CHUNK = 64 * 1024;
+
+/**
+ * Byte offset where the last `lines` newline-terminated lines begin, matching
+ * `tail -n N` (a trailing newline terminates the last line rather than adding
+ * an empty one). Scans backwards in chunks so huge logs are never loaded whole.
+ */
+async function tailStartOffset(filePath, lines) {
+  let handle;
+  try {
+    handle = await fsp.open(filePath, 'r');
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return 0;
+    throw err;
+  }
+  try {
+    const { size } = await handle.stat();
+    if (size === 0) return 0;
+    let pos = size;
+    let found = 0;
+    let skipTrailing = true;
+    while (pos > 0) {
+      const start = Math.max(0, pos - TAIL_SCAN_CHUNK);
+      const length = pos - start;
+      const buffer = Buffer.alloc(length);
+      const { bytesRead } = await handle.read(buffer, 0, length, start);
+      for (let i = bytesRead - 1; i >= 0; i--) {
+        const absolute = start + i;
+        const byte = buffer[i];
+        if (skipTrailing) {
+          skipTrailing = false;
+          if (byte === 0x0a) continue;
+        }
+        if (byte === 0x0a) {
+          found++;
+          if (found === lines) return absolute + 1;
+        }
+      }
+      pos = start;
+    }
+    return 0;
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
+ * EOF offset that does not split a multi-byte UTF-8 character: if the file ends
+ * in the incomplete prefix of a legal character, roll back to its lead byte.
+ */
+async function safeEofOffset(filePath) {
+  let handle;
+  try {
+    handle = await fsp.open(filePath, 'r');
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return 0;
+    throw err;
+  }
+  try {
+    const { size } = await handle.stat();
+    if (size === 0) return 0;
+    const window = Math.min(size, 4);
+    const buffer = Buffer.alloc(window);
+    const { bytesRead } = await handle.read(buffer, 0, window, size - window);
+    if (bytesRead === 0) return size;
+    let i = bytesRead - 1;
+    let continuations = 0;
+    while (i >= 0 && buffer[i] >= 0x80 && buffer[i] <= 0xbf) {
+      continuations++;
+      i--;
+    }
+    if (i < 0) return size;
+    const lead = buffer[i];
+    let expected = 0;
+    if (lead >= 0xc2 && lead <= 0xdf) expected = 2;
+    else if (lead >= 0xe0 && lead <= 0xef) expected = 3;
+    else if (lead >= 0xf0 && lead <= 0xf4) expected = 4;
+    else return size;
+    const available = continuations + 1;
+    if (available >= expected) return size;
+    if (continuations > 0) {
+      const first = buffer[i + 1];
+      if (lead === 0xe0 && first < 0xa0) return size;
+      if (lead === 0xed && first > 0x9f) return size;
+      if (lead === 0xf0 && first < 0x90) return size;
+      if (lead === 0xf4 && first > 0x8f) return size;
+    }
+    return size - available;
+  } finally {
+    await handle.close();
+  }
+}
+
 async function readFrom(file, start) {
   let handle;
   try {
@@ -383,6 +476,23 @@ export class JobStore {
       done: job.done,
       startedAt: job.startedAt,
     };
+  }
+
+  async offsets(jobId, tail) {
+    const job = this.#jobs.get(jobId);
+    if (!job) throw new JobNotFoundError();
+    if (tail === 0) {
+      const [stdout, stderr] = await Promise.all([
+        safeEofOffset(job.outPath),
+        safeEofOffset(job.errPath),
+      ]);
+      return { stdout, stderr };
+    }
+    const [stdout, stderr] = await Promise.all([
+      tailStartOffset(job.outPath, tail),
+      tailStartOffset(job.errPath, tail),
+    ]);
+    return { stdout, stderr };
   }
 
   signal(jobId, signal) {
@@ -825,34 +935,60 @@ function createChannelRegistry({ psk, ttlMs = 600_000, maxHandshakes = 60, now =
 }
 
 const CLIENT_LEASE_GRACE_MS = 10 * 60_000;
-const CLIENT_LEASE_POLL_MS = 30_000;
+const CLIENT_LEASE_PREP_GRACE_MS = 60_000;
 
 /**
- * Track the CLI lease for an ephemeral run. Any authenticated request calls
- * touch(); after graceMs without activity, onExpire fires exactly once.
+ * Track the CLI lease for an ephemeral run in three phases:
+ * pending (no timer) -> prep (short grace while the job has not started)
+ * -> job (long grace after POST /v1/exec). Any authenticated request calls
+ * touch() and re-arms the current phase's timer. onExpire fires once with the
+ * phase that expired.
  */
 export function createClientLease({
   graceMs = CLIENT_LEASE_GRACE_MS,
-  pollMs = CLIENT_LEASE_POLL_MS,
+  prepGraceMs = CLIENT_LEASE_PREP_GRACE_MS,
   now = Date.now,
   onExpire = () => {},
 } = {}) {
-  let lastSeen = now();
-  let stopped = false;
-  const timer = setInterval(() => {
-    if (stopped) return;
-    if (now() - lastSeen >= graceMs) {
-      stopped = true;
-      clearInterval(timer);
-      onExpire();
+  let phase = 'pending';
+  let timer = null;
+
+  const clear = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
     }
-  }, pollMs);
-  timer.unref?.();
+  };
+  const arm = () => {
+    clear();
+    const limit = phase === 'prep' ? prepGraceMs : graceMs;
+    timer = setTimeout(() => {
+      timer = null;
+      if (phase === 'terminated' || phase === 'pending') return;
+      const expiredPhase = phase;
+      phase = 'terminated';
+      onExpire(expiredPhase);
+    }, Math.max(0, limit));
+    timer.unref?.();
+  };
+
   return {
-    touch() { lastSeen = now(); },
+    touch() {
+      if (phase === 'prep' || phase === 'job') arm();
+    },
+    ready() {
+      if (phase !== 'pending') return;
+      phase = 'prep';
+      arm();
+    },
+    jobStarted() {
+      if (phase === 'terminated') return;
+      phase = 'job';
+      arm();
+    },
     stop() {
-      stopped = true;
-      clearInterval(timer);
+      phase = 'terminated';
+      clear();
     },
   };
 }
@@ -871,7 +1007,7 @@ export function createAgentServer(options) {
     onShutdown = () => {},
     leaseExpected = false,
     leaseGraceMs = CLIENT_LEASE_GRACE_MS,
-    leasePollMs = CLIENT_LEASE_POLL_MS,
+    leasePrepGraceMs = CLIENT_LEASE_PREP_GRACE_MS,
   } = options;
 
   if (!Buffer.isBuffer(channelPsk) || channelPsk.length !== 32) {
@@ -883,9 +1019,11 @@ export function createAgentServer(options) {
   const lease = leaseExpected
     ? createClientLease({
         graceMs: leaseGraceMs,
-        pollMs: leasePollMs,
-        onExpire: () => {
-          console.error(`oursong agent: no CLI heartbeat for ${Math.round(leaseGraceMs / 60_000)} minutes, shutting down`);
+        prepGraceMs: leasePrepGraceMs,
+        onExpire: (phase) => {
+          console.error(phase === 'prep'
+            ? `oursong agent: no CLI activity for ${Math.round(leasePrepGraceMs / 1000)}s before job start, shutting down`
+            : `oursong agent: no CLI heartbeat for ${Math.round(leaseGraceMs / 60_000)} minutes, shutting down`);
           setImmediate(() => onShutdown());
         },
       })
@@ -938,6 +1076,7 @@ export function createAgentServer(options) {
         cwd: body.cwd,
         env: body.env,
       });
+      lease?.jobStarted();
       return json(200, result);
     }
 
@@ -1320,6 +1459,20 @@ export function createAgentServer(options) {
             waitMs,
           });
           return json(200, job);
+        } catch (err) {
+          if (err && err.code === 'job_not_found') {
+            return json(404, { error: { code: 'job_not_found', message: 'job not found' } });
+          }
+          throw err;
+        }
+      }
+
+      if (method === 'GET' && parts.length === 4 && parts[3] === 'offsets') {
+        const rawTail = url.searchParams.get('tail');
+        const tail = rawTail === null || rawTail === '' ? Number.NaN : Number(rawTail);
+        if (!Number.isSafeInteger(tail) || tail < 0) die('invalid tail');
+        try {
+          return json(200, await jobs.offsets(jobId, tail));
         } catch (err) {
           if (err && err.code === 'job_not_found') {
             return json(404, { error: { code: 'job_not_found', message: 'job not found' } });
@@ -2556,6 +2709,7 @@ export async function main(env = process.env) {
   });
 
   await supervisor.start();
+  serverHandle.lease?.ready();
 
   hub = createTerminalHub({ depsDir: DEFAULT_PTY_DIR });
 
