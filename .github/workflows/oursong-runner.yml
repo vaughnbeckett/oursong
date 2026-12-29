@@ -49,7 +49,6 @@ jobs:
       SESSION_ID: ${{ inputs.session-id }}
       TUNNEL_TYPE: ${{ inputs.tunnel-type }}
       TUNNEL_COUNT: ${{ inputs.tunnel-count }}
-      TUNNEL_DEBUG: '1'
       CLIENT_LEASE: ${{ inputs.client-lease }}
       TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}
       OS_TYPE: ${{ inputs.os-type }}

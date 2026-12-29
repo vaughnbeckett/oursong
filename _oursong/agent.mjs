@@ -1941,9 +1941,6 @@ export class TunnelSupervisor {
     // keep the tail so a failed start can report what the tunnel actually said.
     const capture = (chunk) => {
       this.#lastOutput = (this.#lastOutput + chunk.toString('utf8')).slice(-TUNNEL_TAIL_CHARS);
-      if (process.env.TUNNEL_DEBUG === '1') {
-        process.stderr.write(`[tunnel ${this.#provider}] ${chunk.toString('utf8')}`);
-      }
     };
     child.stdout?.on('data', capture);
     child.stderr?.on('data', capture);
