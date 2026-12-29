@@ -201,12 +201,22 @@ export function readAgentEnv(env = process.env) {
     throw new Error(`invalid TIMEOUT_MINUTES: ${rawTimeout}`);
   }
 
+  const rawTunnelCount = env.TUNNEL_COUNT ?? '1';
+  const tunnelCount = Number(rawTunnelCount);
+  if (!Number.isInteger(tunnelCount) || tunnelCount < 1 || tunnelCount > 8) {
+    throw new Error(`invalid TUNNEL_COUNT: ${rawTunnelCount}`);
+  }
+  if (tunnelType === 'ngrok' && tunnelCount > 1) {
+    throw new Error('TUNNEL_COUNT > 1 is not supported with ngrok');
+  }
+
   const osType = env.OS_TYPE || 'linux';
   return {
     sessionId: required('SESSION_ID'),
     channelPsk: required('CHANNEL_PSK'),
     port,
     tunnelType,
+    tunnelCount,
     tunnelBin: required('TUNNEL_BIN'),
     tunnelToken: env.TUNNEL_TOKEN || undefined,
     tunnelUrl: env.TUNNEL_URL || undefined,
@@ -1686,7 +1696,7 @@ export function pickNgrokUrl(json) {
  * carries a credential: the URL is public, and the session's channel key is
  * what authenticates and seals every request over it.
  */
-export function buildEndpointDocument({ sessionId, provider, generation, url, osLabel, startedAt = new Date() }) {
+export function buildEndpointDocument({ sessionId, provider, generation, url, urls, osLabel, startedAt = new Date() }) {
   return {
     v: 2,
     channel: 'noise-psk-v1',
@@ -1694,6 +1704,7 @@ export function buildEndpointDocument({ sessionId, provider, generation, url, os
     provider,
     generation,
     url,
+    ...(urls ? { urls } : {}),
     os: osLabel,
     startedAt: startedAt.toISOString(),
   };
@@ -2630,7 +2641,7 @@ export async function main(env = process.env) {
   const rootDir = process.cwd();
   const startedAt = new Date();
 
-  let supervisor;
+  let supervisors = [];
   let serverHandle;
   let hub;
   let publisher;
@@ -2646,7 +2657,7 @@ export async function main(env = process.env) {
       } catch {
         // Losing the endpoint delete must not keep the process alive.
       }
-      supervisor.stop();
+      for (const supervisor of supervisors) supervisor.stop();
       hub?.close();
       try {
         await serverHandle.close();
@@ -2663,25 +2674,35 @@ export async function main(env = process.env) {
     sessionId: config.sessionId,
   });
 
-  const publish = (url, generation) => publisher.publish(buildEndpointDocument({
-    sessionId: config.sessionId,
-    provider: config.tunnelType,
-    generation,
-    url,
-    osLabel: config.osLabel,
-    startedAt,
-  }));
+  const tunnelUrls = Array.from({ length: config.tunnelCount }, () => undefined);
+  const tunnelGenerations = Array.from({ length: config.tunnelCount }, () => 0);
+  const publish = async (index, url, generation) => {
+    tunnelUrls[index] = url;
+    tunnelGenerations[index] = generation;
+    if (tunnelUrls.some((u) => u === undefined)) return;
+    await publisher.publish(buildEndpointDocument({
+      sessionId: config.sessionId,
+      provider: config.tunnelType,
+      generation: Math.max(...tunnelGenerations),
+      url: tunnelUrls[0],
+      urls: config.tunnelCount > 1 ? [...tunnelUrls] : undefined,
+      osLabel: config.osLabel,
+      startedAt,
+    }));
+  };
 
-  supervisor = new TunnelSupervisor({
+  supervisors = tunnelUrls.map((_, index) => new TunnelSupervisor({
     provider: config.tunnelType,
     port: config.port,
     bin: config.tunnelBin,
-    token: config.tunnelToken,
-    fixedUrl: config.tunnelUrl,
-    workDir: path.join(os.tmpdir(), `oursong-tunnel-${config.sessionId}`),
-    publish,
+    // A gradio token is also its public subdomain; multiple tunnels must mint
+    // distinct names instead of claiming the same hostname.
+    token: config.tunnelType === 'gradio' && config.tunnelCount > 1 ? undefined : config.tunnelToken,
+    fixedUrl: config.tunnelCount > 1 ? undefined : config.tunnelUrl,
+    workDir: path.join(os.tmpdir(), `oursong-tunnel-${config.sessionId}-${index}`),
+    publish: (url, generation) => publish(index, url, generation),
     unpublish: () => publisher.remove(),
-  });
+  }));
 
   serverHandle = createAgentServer({
     channelPsk: decodePsk(config.channelPsk),
@@ -2707,7 +2728,12 @@ export async function main(env = process.env) {
     serverHandle.server.listen(config.port, '127.0.0.1');
   });
 
-  await supervisor.start();
+  try {
+    await Promise.all(supervisors.map((supervisor) => supervisor.start()));
+  } catch (err) {
+    for (const supervisor of supervisors) supervisor.stop();
+    throw err;
+  }
   serverHandle.lease?.ready();
 
   hub = createTerminalHub({ depsDir: DEFAULT_PTY_DIR });
@@ -2742,7 +2768,7 @@ export async function main(env = process.env) {
   process.once('SIGINT', stop);
   process.once('SIGTERM', stop);
 
-  console.log(`oursong agent listening on 127.0.0.1:${config.port} via ${config.tunnelType}`);
+  console.log(`oursong agent listening on 127.0.0.1:${config.port} via ${config.tunnelType} x${config.tunnelCount}`);
 }
 
 const invokedPath = process.argv[1] ? path.resolve(process.argv[1]) : '';
