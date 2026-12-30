@@ -1135,7 +1135,12 @@ export function createAgentServer(options) {
 
     if (method === 'GET' && pathname === '/v1/caps') {
       await ensureDirectory(UPLOAD_CACHE_DIR);
-      return json(200, { gzip: true, batch: true, uploadCache: UPLOAD_CACHE_DIR });
+      return json(200, {
+        gzip: true,
+        batch: true,
+        uploadCache: UPLOAD_CACHE_DIR,
+        cpus: Math.max(1, os.availableParallelism?.() ?? os.cpus().length),
+      });
     }
 
     if (method === 'GET') {
