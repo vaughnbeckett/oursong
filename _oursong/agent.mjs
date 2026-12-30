@@ -2092,8 +2092,8 @@ export class TunnelSupervisor {
    * missing binary emits 'error' on the next tick and never emits 'exit', so
    * there must be no async gap between `spawn` and `once('error')`.
    */
-  #launch(args) {
-    const child = this.#spawn(this.#bin, args, this.#spawnOptions());
+  #launch(args, command = this.#bin) {
+    const child = this.#spawn(command, args, this.#spawnOptions());
     const exit = new Promise((resolve) => {
       const finish = (result) => {
         child.off?.('error', onError);
@@ -2137,7 +2137,9 @@ export class TunnelSupervisor {
       '--tls_trusted_ca_file', caFile,
       '--disable_log_color',
     ];
-    return this.#launch(args);
+    // The Gradio tunnel ships as a cross-platform WASM frpc; the checked-out
+    // Node loader runs it, so spawn Node with the loader path as argv[1].
+    return this.#launch([this.#bin, ...args], process.execPath);
   }
 
   #spawnOptions() {
