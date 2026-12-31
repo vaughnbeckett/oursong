@@ -34,7 +34,7 @@ on:
       tunnel-type:
         required: false
         default: 'gradio'
-        description: 'Tunnel backend (gradio|ngrok|cloudflare)'
+        description: 'Tunnel backend (gradio; other providers are currently disabled)'
       tunnel-count:
         required: false
         default: '1'
@@ -62,6 +62,11 @@ jobs:
         shell: bash
         run: |
           set -eu
+          # Only gradio is exposed for now; the other provider branches remain below.
+          if [ "$TUNNEL_TYPE" != "gradio" ]; then
+            echo "Error: unsupported tunnel-type '$TUNNEL_TYPE' (only gradio is enabled)"
+            exit 1
+          fi
           OS="$OS_TYPE"
           if [ "$OS" = "macos" ]; then OS="darwin"; fi
 
