@@ -1808,6 +1808,7 @@ export class TunnelSupervisor {
   #generation = 0;
   #url = undefined;
   #child = null;
+  #childActive = false;
   #childExit = null;
   #failedAttempts = 0;
   // The last thing the tunnel child printed. A provider error (a 429 from
@@ -1830,6 +1831,7 @@ export class TunnelSupervisor {
       unpublish,
       restartLimit = DEFAULT_RESTART_LIMIT,
       onUrl,
+      generationBase = 0,
     } = options;
 
     this.#provider = provider;
@@ -1848,6 +1850,7 @@ export class TunnelSupervisor {
     this.#unpublish = unpublish;
     this.#restartLimit = restartLimit;
     this.#onUrl = onUrl;
+    this.#generation = generationBase;
   }
 
   get url() {
@@ -1877,6 +1880,16 @@ export class TunnelSupervisor {
     this.#killChild();
     // A caller still waiting for the first URL must not hang forever.
     this.#rejectReady?.(new Error('tunnel stopped'));
+  }
+
+  /**
+   * Kill the live tunnel child so the supervision loop spawns a replacement
+   * and publishes a new generation. A stopped supervisor or one without a
+   * live child is left untouched.
+   */
+  restart() {
+    if (this.#stopped || !this.#child || !this.#childActive) return;
+    this.#killChild();
   }
 
   async #supervise() {
@@ -1934,6 +1947,7 @@ export class TunnelSupervisor {
 
   async #attempt() {
     this.#child = null;
+    this.#childActive = false;
     this.#lastOutput = '';
     // `#launch` attaches the error/exit listeners in the same tick as the
     // spawn, so a spawn failure is handled even if `stop()` runs before this
@@ -1941,6 +1955,10 @@ export class TunnelSupervisor {
     const { child, exit } = await this.#spawnChild();
     this.#child = child;
     this.#childExit = exit;
+    this.#childActive = true;
+    exit.then(() => {
+      if (this.#child === child) this.#childActive = false;
+    });
 
     // The URL readers only extract a URL and throw the rest of the buffer away;
     // keep the tail so a failed start can report what the tunnel actually said.
@@ -2161,6 +2179,7 @@ export class TunnelSupervisor {
   #killChild() {
     const child = this.#child;
     this.#child = null;
+    this.#childActive = false;
     if (!child || typeof child.kill !== 'function') return;
     try {
       child.kill();
@@ -2525,13 +2544,13 @@ export function createTerminalHub(options = {}) {
     closed = true;
     for (const session of sessions.values()) {
       if (session.timer) clearTimeout(session.timer);
-      if (!session.finished) {
-        session.finished = true;
-        try {
-          session.pty.kill();
-        } catch {
-          // Already gone.
-        }
+      // Kill even finished sessions: a finished PTY can still own a Windows
+      // ConPTY/conhost helper that keeps the agent process from exiting.
+      session.finished = true;
+      try {
+        session.pty.kill();
+      } catch {
+        // Already gone.
       }
       for (const socket of session.sockets) {
         try {
@@ -2633,6 +2652,231 @@ export function handleTerminalUpgrade({ req, socket, head, channels, hub, getWeb
       console.error(`terminal unavailable: ${err?.message ?? err}`);
       reject(socket, 500, 'Internal Server Error');
     });
+}
+
+/**
+ * Start the loopback API and keep its public tunnel alive indefinitely.
+ * Unlike `main()`, tunnel failures never terminate the runtime and no lease or
+ * watchdog is attached; `serve` owns endpoint publication and cleanup.
+ */
+export async function startPersistentAgent(options) {
+  const {
+    sessionId,
+    channelPsk,
+    port,
+    rootDir = process.cwd(),
+    provider,
+    bin,
+    token,
+    fixedUrl,
+    generationBase = 0,
+    startedAt = new Date(),
+    osLabel = '',
+    onPublish,
+    onListening,
+    spawn = spawnProcess,
+    fetchImpl = fetch,
+    sleep: sleepImpl = sleep,
+    restartLimit = Number.POSITIVE_INFINITY,
+    probeIntervalMs = 60_000,
+    probeFailures = 3,
+    probeTimeoutMs = 10_000,
+    probeFetchImpl = fetch,
+  } = options;
+
+  const serverHandle = createAgentServer({
+    channelPsk: decodePsk(channelPsk),
+    sessionId,
+    rootDir,
+    leaseExpected: false,
+  });
+
+  try {
+    await new Promise((resolve, reject) => {
+      const onError = (err) => {
+        serverHandle.server.off('listening', onListeningEvent);
+        reject(err);
+      };
+      const onListeningEvent = () => {
+        serverHandle.server.off('error', onError);
+        resolve();
+      };
+      serverHandle.server.once('error', onError);
+      serverHandle.server.once('listening', onListeningEvent);
+      serverHandle.server.listen(port, '127.0.0.1');
+    });
+  } catch (err) {
+    try {
+      await serverHandle.close();
+    } catch {
+      // The server may not have started listening.
+    }
+    throw err;
+  }
+
+  const address = serverHandle.server.address();
+  const actualPort = address && typeof address === 'object' ? address.port : port;
+  onListening?.(actualPort);
+
+  const hub = createTerminalHub({ depsDir: DEFAULT_PTY_DIR });
+
+  // `ws` is only needed once a terminal actually connects. Installing it at
+  // startup would make every non-TTY session depend on npm and the network.
+  let wssPromise = null;
+  const getWebSocketServer = () => {
+    if (!wssPromise) {
+      wssPromise = (async () => {
+        await ensurePtyModules({ dir: DEFAULT_PTY_DIR });
+        const require = createRequire(path.join(DEFAULT_PTY_DIR, 'index.js'));
+        const { WebSocketServer } = require('ws');
+        return new WebSocketServer({ noServer: true });
+      })();
+      wssPromise.catch(() => { wssPromise = null; });
+    }
+    return wssPromise;
+  };
+
+  serverHandle.server.on('upgrade', (req, socket, head) =>
+    handleTerminalUpgrade({
+      req,
+      socket,
+      head,
+      channels: serverHandle.channels,
+      hub,
+      lease: undefined,
+      getWebSocketServer,
+    }));
+
+  let supervisor;
+  let currentUrl;
+  let closed = false;
+  let closing = null;
+  let probeTimer = null;
+  let probeInFlight = false;
+  let probeFailureCount = 0;
+
+  const stopProbeTimer = () => {
+    if (probeTimer) {
+      clearInterval(probeTimer);
+      probeTimer = null;
+    }
+  };
+
+  const failProbe = () => {
+    probeFailureCount += 1;
+    if (probeFailureCount < probeFailures) return;
+    stopProbeTimer();
+    probeFailureCount = 0;
+    console.error(`oursong agent: tunnel health check failed ${probeFailures} times; restarting tunnel`);
+    supervisor.restart();
+  };
+
+  const probeOnce = async (url) => {
+    if (closed || probeInFlight || !url) return;
+    probeInFlight = true;
+    try {
+      const res = await probeFetchImpl(`${url}/v1/health`, {
+        signal: AbortSignal.timeout(probeTimeoutMs),
+      });
+      let healthy = false;
+      if (res.ok) {
+        const body = await res.json().catch(() => null);
+        healthy = Boolean(body && body.ok === true && body.session === sessionId);
+      }
+      if (closed || url !== currentUrl) return;
+      if (healthy) {
+        probeFailureCount = 0;
+        return;
+      }
+      failProbe();
+    } catch {
+      if (closed || url !== currentUrl) return;
+      failProbe();
+    } finally {
+      probeInFlight = false;
+    }
+  };
+
+  const startProbeTimer = () => {
+    stopProbeTimer();
+    probeFailureCount = 0;
+    if (closed || !currentUrl) return;
+    const url = currentUrl;
+    probeTimer = setInterval(() => {
+      probeOnce(url).catch(() => {});
+    }, probeIntervalMs);
+    probeTimer.unref?.();
+  };
+
+  supervisor = new TunnelSupervisor({
+    provider,
+    port: actualPort,
+    bin,
+    token,
+    fixedUrl,
+    workDir: path.join(os.tmpdir(), `oursong-tunnel-${sessionId}`),
+    generationBase,
+    restartLimit,
+    spawn,
+    fetchImpl,
+    sleep: sleepImpl,
+    onUrl: (url) => {
+      currentUrl = url;
+      startProbeTimer();
+    },
+    publish: async (url, generation) => {
+      try {
+        await onPublish(buildEndpointDocument({
+          sessionId,
+          provider,
+          generation,
+          url,
+          osLabel,
+          startedAt,
+        }));
+      } catch (err) {
+        console.error(`oursong agent: endpoint publish failed: ${err && err.message ? err.message : err}`);
+      }
+    },
+    unpublish: () => {},
+  });
+
+  const close = () => {
+    if (closing) return closing;
+    closed = true;
+    closing = (async () => {
+      stopProbeTimer();
+      supervisor.stop();
+      hub.close();
+      try {
+        await serverHandle.close();
+      } catch {
+        // The server may already be closed.
+      }
+    })();
+    return closing;
+  };
+
+  supervisor.start().catch((err) => {
+    if (!closed) {
+      console.error(`oursong agent: tunnel supervisor stopped: ${err && err.message ? err.message : err}`);
+    }
+  });
+
+  return {
+    server: serverHandle.server,
+    supervisor,
+    hub,
+    lease: undefined,
+    get url() {
+      return supervisor.url;
+    },
+    get generation() {
+      return supervisor.generation;
+    },
+    port: actualPort,
+    close,
+  };
 }
 
 /**
