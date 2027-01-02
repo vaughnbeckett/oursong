@@ -2155,8 +2155,8 @@ export class TunnelSupervisor {
       '--tls_trusted_ca_file', caFile,
       '--disable_log_color',
     ];
-    // The Gradio tunnel ships as a cross-platform WASM frpc; the checked-out
-    // Node loader runs it, so spawn Node with the loader path as argv[1].
+    // The Gradio tunnel ships as a cross-platform WASM frpc in netbridge; the
+    // installed Node loader runs it, so spawn Node with the loader path as argv[1].
     return this.#launch([this.#bin, ...args], process.execPath);
   }
 

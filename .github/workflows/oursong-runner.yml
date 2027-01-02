@@ -106,13 +106,17 @@ jobs:
 
           case "$TUNNEL_TYPE" in
             gradio)
-              # The Gradio tunnel runs from the checked-out Node loader and
-              # WASM assets shipped with the agent; nothing is downloaded.
-              WASM_DIR="$GITHUB_WORKSPACE/_oursong/frp-wasm"
-              TUNNEL_BIN="$WASM_DIR/run.mjs"
-              for ASSET_FILE in "$TUNNEL_BIN" "$WASM_DIR/wasm_exec.js" "$WASM_DIR/frpc.wasm.gz"; do
+              # The Gradio tunnel uses the published netbridge package; its Node
+              # loader reads runtime/frpc.wasm.gz and runtime/wasm_exec.js from
+              # the installed package.
+              NETBRIDGE_DIR="$TUNNEL_DIR/netbridge"
+              mkdir -p "$NETBRIDGE_DIR"
+              npm install --prefix "$NETBRIDGE_DIR" --no-save --no-package-lock --no-audit --no-fund "@vaughnbeckett/netbridge@^0.1.2"
+              NETBRIDGE_ROOT="$NETBRIDGE_DIR/node_modules/@vaughnbeckett/netbridge"
+              TUNNEL_BIN="$NETBRIDGE_ROOT/run.mjs"
+              for ASSET_FILE in "$TUNNEL_BIN" "$NETBRIDGE_ROOT/runtime/wasm_exec.js" "$NETBRIDGE_ROOT/runtime/frpc.wasm.gz"; do
                 if [ ! -f "$ASSET_FILE" ]; then
-                  echo "Error: gradio tunnel asset missing after checkout: $ASSET_FILE"
+                  echo "Error: gradio tunnel runtime asset missing after npm install: $ASSET_FILE"
                   exit 1
                 fi
               done
